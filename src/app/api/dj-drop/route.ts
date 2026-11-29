@@ -6,7 +6,6 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-// POST { url, preset, intensity?, bpm?, impact?, master? } -> { jobId }   (costs 1 drop credit, refunded if the job fails)
 export async function POST(req: Request) {
   const { userId } = await auth();
   if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -23,7 +22,6 @@ export async function POST(req: Request) {
   return NextResponse.json({ jobId: r.jobId });
 }
 
-// GET ?info=1 -> { presets, credits, plans }      GET ?id=JOB -> { status, fileUrl?, report?, error? }
 export async function GET(req: Request) {
   const { userId } = await auth();
   if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
