@@ -43,7 +43,7 @@ export function plansFor(region: Region) {
 
 
 // ---- Mastering-only: for users who already have a mixed / pre-mixed track ----
-export type Service = "mix-master" | "master-only";
+export type Service = "mix-master" | "master-only" | "drop";
 
 export type MasterPlan = Plan & { service: Service };
 
@@ -53,9 +53,18 @@ export const MASTER_PLANS: MasterPlan[] = [
   { id: "master-album",  name: "Master Album",  tracks: 10, ngn: 31500, usd: 52, tagline: "Master 10 finished stereo mixes", service: "master-only" },
 ];
 
+// ---- DJ drops / jingles: sold separately, never touches a user's mix or master balance ----
+export const DROP_PLANS: MasterPlan[] = [
+  { id: "drop-single", name: "DJ Drop",    tracks: 1, ngn: 2000, usd: 3, tagline: "1 custom DJ drop / jingle", service: "drop" },
+  { id: "drop-3",      name: "DJ Drop x3", tracks: 3, ngn: 5000, usd: 8, tagline: "3 drops: try different styles", service: "drop", popular: true },
+];
+
+export const DROP_TIER_IDS = DROP_PLANS.map((p) => p.id);
+
 export const ALL_PAID_PLANS: MasterPlan[] = [
   ...PLANS.filter((p) => p.id !== "free").map((p) => ({ ...p, service: "mix-master" as Service })),
   ...MASTER_PLANS,
+  ...DROP_PLANS,
 ];
 
 export function findPlanById(id: string): MasterPlan | undefined {

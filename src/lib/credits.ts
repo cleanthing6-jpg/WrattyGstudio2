@@ -1,7 +1,7 @@
 import { sql } from "./db";
 import { findPlanById } from "./pricing";
 
-export type CreditType = "beat" | "cover" | "mix" | "master";
+export type CreditType = "beat" | "cover" | "mix" | "master" | "drop";
 
 let ready = false;
 
@@ -13,6 +13,8 @@ async function ensureSchema() {
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS masters_used INT DEFAULT 0`;
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS mix_credits INT DEFAULT 0`;
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS master_credits INT DEFAULT 0`;
+  await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS drops_used INT DEFAULT 0`;
+  await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS drop_credits INT DEFAULT 0`;
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS usage_reset_at TIMESTAMPTZ DEFAULT NOW()`;
 
   // Idempotent: only fires for legacy paid rows that have no granted total yet.
@@ -44,6 +46,7 @@ function left(user: any) {
   return {
     mixes: Math.max(0, Number(user.mix_credits ?? 0) - Number(user.mixes_used ?? 0)),
     masters: Math.max(0, Number(user.master_credits ?? 0) - Number(user.masters_used ?? 0)),
+    drops: Math.max(0, Number(user.drop_credits ?? 0) - Number(user.drops_used ?? 0)),
   };
 }
 
@@ -55,9 +58,10 @@ export async function checkCredit(userId: string, type: CreditType) {
     type === "beat" ? Number(user.beats_used ?? 0)
     : type === "cover" ? Number(user.covers_used ?? 0)
     : type === "mix" ? Number(user.mixes_used ?? 0)
+    : type === "drop" ? Number(user.drops_used ?? 0)
     : Number(user.masters_used ?? 0);
 
-  const remaining = type === "mix" ? b.mixes : type === "master" ? b.masters : 0;
+  const remaining = type === "mix" ? b.mixes : type === "master" ? b.masters : type === "drop" ? b.drops : 0;
 
   // `remaining` is what is LEFT, not a ceiling - so allowed means "more than zero".
   return { allowed: remaining > 0, used, remaining, limit: remaining, tier: String(user.tier || "free") };
@@ -78,6 +82,9 @@ export async function consumeCredit(userId: string, type: CreditType): Promise<b
   } else if (type === "mix") {
     result = await sql`UPDATE users SET mixes_used = mixes_used + 1
       WHERE id = ${userId} AND mixes_used < mix_credits RETURNING mixes_used`;
+  } else if (type === "drop") {
+    result = await sql`UPDATE users SET drops_used = drops_used + 1
+      WHERE id = ${userId} AND drops_used < drop_credits RETURNING drops_used`;
   } else {
     result = await sql`UPDATE users SET masters_used = masters_used + 1
       WHERE id = ${userId} AND masters_used < master_credits RETURNING masters_used`;
@@ -93,15 +100,17 @@ export async function consumeCredit(userId: string, type: CreditType): Promise<b
 export async function grantCredits(userId: string, tier: string) {
   const plan = findPlanById(tier);
   if (!plan) throw new Error("Unknown tier: " + tier);
-  const addMix = plan.service === "master-only" ? 0 : plan.tracks;
+  const addMix = plan.service === "mix-master" ? plan.tracks : 0;
   const addMaster = plan.service === "master-only" ? plan.tracks : 0;
+  const addDrop = plan.service === "drop" ? plan.tracks : 0;
 
   await getUser(userId);
   await sql`
     UPDATE users
     SET mix_credits = mix_credits + ${addMix},
         master_credits = master_credits + ${addMaster},
-        tier = ${tier}
+        drop_credits = drop_credits + ${addDrop},
+        tier = CASE WHEN ${addDrop}::int > 0 THEN tier ELSE ${tier}::text END
     WHERE id = ${userId}
   `;
 }
@@ -118,6 +127,8 @@ export async function setTier(userId: string, tier: string) {
 export async function refundCredit(userId: string, type: CreditType) {
   if (type === "mix") {
     await sql`UPDATE users SET mixes_used = GREATEST(0, mixes_used - 1) WHERE id = ${userId}`;
+  } else if (type === "drop") {
+    await sql`UPDATE users SET drops_used = GREATEST(0, drops_used - 1) WHERE id = ${userId}`;
   } else if (type === "master") {
     await sql`UPDATE users SET masters_used = GREATEST(0, masters_used - 1) WHERE id = ${userId}`;
   }
