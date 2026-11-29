@@ -62,7 +62,12 @@ export async function startDrop(userId: string, input: StartInput): Promise<Star
   if (!PRESET_IDS.includes(preset)) return { ok: false, status: 400, error: "unknown preset", presets: PRESET_IDS };
 
   await ensureSchema();
-  if (!(await consumeCredit(userId, "drop"))) {
+  
+  // OWNER BYPASS
+  const ownerId = (process.env.OWNER_USER_ID || "user_3JwUmxdbT5FMshejHI7swJNHs9t").trim();
+  const isOwner = !!ownerId && userId === ownerId;
+
+  if (!isOwner && !(await consumeCredit(userId, "drop"))) {
     return { ok: false, status: 402, error: "No DJ drop credits left. Buy a drop pack to continue." };
   }
 
@@ -86,14 +91,14 @@ export async function startDrop(userId: string, input: StartInput): Promise<Star
     // falls through
   }
   if (!jobId) {
-    await refundCredit(userId, "drop");
+    if (!isOwner) await refundCredit(userId, "drop");
     return { ok: false, status: 502, error: "Could not start the drop. Your credit was returned." };
   }
 
   try {
     await sql`INSERT INTO dj_drops (id, user_id, preset, status) VALUES (${jobId}, ${userId}, ${preset}, 'queued')`;
   } catch {
-    await refundCredit(userId, "drop");
+    if (!isOwner) await refundCredit(userId, "drop");
     return { ok: false, status: 500, error: "Could not save the job. Your credit was returned." };
   }
   return { ok: true, jobId };
