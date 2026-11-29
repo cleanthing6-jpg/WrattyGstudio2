@@ -1,5 +1,5 @@
-import DJDropCard from "@/components/DJDropCard";
 "use client";
+import DJDropCard from "@/components/DJDropCard";
 import { masterStage } from "@/lib/masterStage";
 import Link from "next/link";
 import { useUser } from "@clerk/nextjs";
@@ -351,7 +351,6 @@ function StudioInner() {
   if (!user) return <div className="min-h-screen flex items-center justify-center text-gray-500">Loading…</div>;
 
   return (
-    <DJDropCard />
     <div className="min-h-screen bg-white px-4 py-8 max-w-4xl mx-auto">
       <h1 className="text-3xl font-bold mb-2">Studio</h1>
       <p className="text-gray-500 mb-8">Mix and master your tracks</p>
@@ -487,6 +486,7 @@ function StudioInner() {
           
         </div>
       )}
+      <DJDropCard />
     </div>
   );
 }

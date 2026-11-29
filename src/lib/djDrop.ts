@@ -2,6 +2,7 @@ import { sql } from "./db";
 import { consumeCredit, refundCredit, checkCredit } from "./credits";
 import { DROP_PLANS } from "./pricing";
 
+// What users see in the style dropdown. ids MUST match PRESETS in dj_drop_chain.py.
 export const DJ_PRESETS = [
   { id: "club",      label: "Club",      blurb: "Punchy and wide. Built for the dance floor." },
   { id: "radio",     label: "Radio",     blurb: "Tight and clean with a short tail. Station-ID style." },
@@ -13,8 +14,8 @@ export const DJ_PRESETS = [
 ] as const;
 
 const PRESET_IDS: string[] = DJ_PRESETS.map((p) => p.id);
-const STALE_MS = 15 * 60 * 1000;
-const UNKNOWN_MS = 3 * 60 * 1000;
+const STALE_MS = 15 * 60 * 1000;        // a job still running after this is treated as failed (credit returned)
+const UNKNOWN_MS = 3 * 60 * 1000;       // Modal has no record of the job after this long = failed
 
 function cfg() {
   const base = (process.env.DJ_API_URL || "").replace(/\/+$/, "");
@@ -62,12 +63,7 @@ export async function startDrop(userId: string, input: StartInput): Promise<Star
   if (!PRESET_IDS.includes(preset)) return { ok: false, status: 400, error: "unknown preset", presets: PRESET_IDS };
 
   await ensureSchema();
-  
-  // OWNER BYPASS
-  const ownerId = (process.env.OWNER_USER_ID || "user_3JwUmxdbT5FMshejHI7swJNHs9t").trim();
-  const isOwner = !!ownerId && userId === ownerId;
-
-  if (!isOwner && !(await consumeCredit(userId, "drop"))) {
+  if (!(await consumeCredit(userId, "drop"))) {
     return { ok: false, status: 402, error: "No DJ drop credits left. Buy a drop pack to continue." };
   }
 
@@ -88,17 +84,17 @@ export async function startDrop(userId: string, input: StartInput): Promise<Star
     const data: any = await r.json().catch(() => ({}));
     if (r.ok && typeof data.jobId === "string" && /^[0-9a-f]{32}$/.test(data.jobId)) jobId = data.jobId;
   } catch {
-    // falls through
+    // falls through: credit is returned below
   }
   if (!jobId) {
-    if (!isOwner) await refundCredit(userId, "drop");
+    await refundCredit(userId, "drop");
     return { ok: false, status: 502, error: "Could not start the drop. Your credit was returned." };
   }
 
   try {
     await sql`INSERT INTO dj_drops (id, user_id, preset, status) VALUES (${jobId}, ${userId}, ${preset}, 'queued')`;
   } catch {
-    if (!isOwner) await refundCredit(userId, "drop");
+    await refundCredit(userId, "drop");
     return { ok: false, status: 500, error: "Could not save the job. Your credit was returned." };
   }
   return { ok: true, jobId };
@@ -139,7 +135,7 @@ export async function pollDrop(userId: string, id: string): Promise<PollResult> 
     });
     if (r.ok) remote = await r.json().catch(() => null);
   } catch {
-    // transient
+    // transient network problem: keep waiting
   }
 
   const st: string = remote && typeof remote.status === "string" ? remote.status : "";
@@ -156,6 +152,7 @@ export async function pollDrop(userId: string, id: string): Promise<PollResult> 
 
   const failed = st === "error" || st === "done" || age > STALE_MS || (st === "unknown" && age > UNKNOWN_MS);
   if (failed) {
+    // the refund happens exactly once, however many times the client polls
     const claimed = await sql`UPDATE dj_drops SET status = 'error', refunded = TRUE
                               WHERE id = ${id} AND refunded = FALSE AND status <> 'done' RETURNING id`;
     if (claimed.length) await refundCredit(userId, "drop");
@@ -163,6 +160,7 @@ export async function pollDrop(userId: string, id: string): Promise<PollResult> 
   }
   return {
     status: 200,
+    // a failed status call (st === "") must not make the UI jump back from "running" to "queued"
     body: { status: st === "running" || st === "" ? "running" : "queued", stage: typeof remote?.stage === "string" ? remote.stage : undefined },
   };
 }
