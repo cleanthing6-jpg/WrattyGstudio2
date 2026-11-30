@@ -1,17 +1,20 @@
-import type { MetadataRoute } from "next";
-
-const BASE = (process.env.APP_URL || "https://wratty-gstudio2.onrender.com").replace(/\/+$/, "");
+import { MetadataRoute } from 'next';
 
 export default function robots(): MetadataRoute.Robots {
   return {
-    rules: [
-      {
-        userAgent: "*",
-        allow: "/",
-        disallow: ["/api/", "/dashboard", "/studio", "/history", "/master",
-                   "/tune", "/beatlock", "/sign-in", "/sign-up"],
-      },
-    ],
-    sitemap: BASE + "/sitemap.xml",
+    rules: {
+      userAgent: '*',
+      allow: '/',
+      // Hide private pages and API routes from Google
+      disallow: [
+        '/api/',
+        '/admin/',
+        '/dashboard/',
+        '/history/',
+        '/sign-in/',
+        '/sign-up/',
+      ],
+    },
+    sitemap: 'https://wrattygstudio2.zevcloud.app/sitemap.xml',
   };
 }
