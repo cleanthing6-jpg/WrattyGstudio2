@@ -18,7 +18,7 @@ const STALE_MS = 15 * 60 * 1000;        // a job still running after this is tre
 const UNKNOWN_MS = 3 * 60 * 1000;       // Modal has no record of the job after this long = failed
 
 function cfg() {
-  const base = (process.env.DJ_API_URL || "").replace(/\/+$/, "");
+  const base = (process.env.DJ_API_URL || "https://wrattyg--wratty-dj-api.us-east.modal.run").replace(/\/+$/, "");
   const secret = process.env.FX_INTERNAL_SECRET || "";
   return base && secret ? { base, secret } : null;
 }
