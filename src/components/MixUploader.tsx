@@ -1,5 +1,6 @@
 "use client";
 import { useRef, useState } from "react";
+import { uploadStem } from "@/lib/freeUpload";
 
 function sanitizeName(name: string): string {
   const dot = name.lastIndexOf(".");
@@ -10,36 +11,11 @@ function sanitizeName(name: string): string {
   return `${base || "stem"}${ext}`;
 }
 
-async function uploadToR2(file: File): Promise<string> {
-  const type = file.type || "application/octet-stream";
-
-  const res = await fetch("/api/upload-url", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: sanitizeName(file.name), type }),
-    cache: "no-store",
-  });
-  if (!res.ok) {
-    throw new Error("Could not get upload URL: " + res.status + " " + (await res.text()).slice(0, 200));
-  }
-  const { url, getUrl } = await res.json();
-  if (!url || !getUrl) throw new Error("No upload URL returned");
-
-  const put = await fetch(url, {
-    method: "PUT",
-    headers: { "Content-Type": type },
-    body: file,
-  });
-  if (!put.ok) {
-    throw new Error("R2 upload failed: " + put.status + " " + (await put.text()).slice(0, 200));
-  }
-
-  return getUrl as string;
-}
 
 export default function MixUploader({ onReady }: { onReady: (url: string, name: string) => void }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState(0);
   const [error, setError] = useState("");
 
   const pick = async (files: FileList | null) => {
@@ -47,9 +23,10 @@ export default function MixUploader({ onReady }: { onReady: (url: string, name: 
     if (!arr.length) return;
     setError("");
     setBusy(true);
+    setProgress(0);
     try {
       for (const file of arr) {
-        const url = await uploadToR2(file);
+        const url = await uploadStem(file, "stems", (pct) => setProgress(pct));
         onReady(url, file.name);
       }
     } catch (e: any) {
@@ -71,7 +48,7 @@ export default function MixUploader({ onReady }: { onReady: (url: string, name: 
           onChange={(e) => pick(e.target.files)}
         />
         {busy ? (
-          <div className="text-gray-400">Uploading… ⏳</div>
+          <div className="text-green-600 font-bold">Uploading… {progress}% ⏳</div>
         ) : (
           <div>
             <div className="text-3xl mb-2">🎙️</div>
