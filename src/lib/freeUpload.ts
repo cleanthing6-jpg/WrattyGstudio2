@@ -25,6 +25,7 @@ async function signUpload(name: string, type: string, folder: Folder): Promise<S
 export async function uploadStem(
   file: File,
   folder: Folder = "stems",
+  onProgress?: (pct: number) => void,
 ): Promise<string> {
   if (!file || file.size === 0) {
     throw new Error("Cannot upload an empty file");
@@ -33,14 +34,22 @@ export async function uploadStem(
   const type = file.type || "application/octet-stream";
   const { url, id, getUrl } = await signUpload(file.name, type, folder);
 
-  const put = await fetch(url, {
-    method: "PUT",
-    headers: { "Content-Type": type },
-    body: file,
+  await new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", url);
+    xhr.setRequestHeader("Content-Type", type);
+    if (onProgress) {
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
+      };
+    }
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      else reject(new Error(`R2 upload ${xhr.status}: ${xhr.responseText.slice(0, 200)}`));
+    };
+    xhr.onerror = () => reject(new Error("Network error during upload"));
+    xhr.send(file);
   });
-  if (!put.ok) {
-    throw new Error(`R2 upload ${put.status}: ${(await put.text()).slice(0, 200)}`);
-  }
 
   // Absolute https URL. Prefer the presigned GET so a non-browser caller
   // (the mix engine) can fetch it without a session cookie.
