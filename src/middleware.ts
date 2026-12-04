@@ -1,6 +1,5 @@
 import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
 
-// These are the exact URLs Googlebot was trying to index
 const isPublicRoute = createRouteMatcher([
   '/', 
   '/studio(.*)', 
@@ -9,13 +8,12 @@ const isPublicRoute = createRouteMatcher([
   '/pricing(.*)',
   '/sign-in(.*)',
   '/sign-up(.*)',
-  '/api/(.*)' // Let API routes pass through
+  '/api/(.*)'
 ]);
 
-export default clerkMiddleware((auth, req) => {
-  // If the route is NOT public, enforce login
+export default clerkMiddleware(async (auth, req) => {
   if (!isPublicRoute(req)) {
-    auth().protect();
+    await auth.protect(); // Fixed for Clerk v5/v6
   }
 });
 

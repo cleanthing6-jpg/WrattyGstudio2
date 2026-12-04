@@ -12,13 +12,10 @@ async function localStartUpload(files: any[]): Promise<any[]> {
     const f: any = list[i];
     const name = (f && f.name) || "stem.wav";
     const file = new File([f], name, { type: (f && f.type) || "audio/wav" });
-    const url = await uploadStem(file, "stems", (pct) => {
-            setMsg("Uploading " + name + " — " + pct + "%");
-          });
+    const url = await uploadStem(file);
     out.push({ ufsUrl: url, url, serverData: { ufsUrl: url, url } });
   }
-  setIsUploading(false);
-    return out;
+  return out;
 }
 
 const startUpload = localStartUpload;
@@ -666,16 +663,7 @@ export default function AiMixer({ stems }: { stems: Stem[] }) {
       {!ready && (
         <p className="mt-2 text-xs text-gray-500">Add at least 2 stems above (e.g. lead vocal + beat) to unlock the engine.</p>
       )}
-      {msg && (
-        <div className="mt-3 flex items-center gap-2">
-          <p className="text-xs text-blue-700">{msg}</p>
-          {isUploading && (
-            <p className="text-xs font-mono text-slate-500">
-              (⏱️ {Math.floor(uploadTimer / 60)}:{String(uploadTimer % 60).padStart(2, '0')})
-            </p>
-          )}
-        </div>
-      )}
+      {msg && <p className="mt-3 text-xs text-blue-700">{msg}</p>}
       {err && <p className="mt-3 text-xs font-semibold text-red-600">⚠️ {err}</p>}
 
       {previewUrl && (
