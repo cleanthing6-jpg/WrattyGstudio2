@@ -31,9 +31,9 @@ def run_mix(job_id: str, stems: list, loudness: str, preset: str = "neutral", ma
     import os
     sys.path.insert(0, "/root/api")
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "fx-api/api"))
-    import mix
     jobs[job_id] = {"status": "running"}
     try:
+        import mix
         res = mix.do_mix(stems, loudness, job_id, max_seconds, preset, reverb_level=reverb_level)
         try:
             mixvol.commit()      # publish the render to wratty-files

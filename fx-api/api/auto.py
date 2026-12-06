@@ -2189,11 +2189,9 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
     beat = _sum(beats) if beats else None
     # Shift BEAT later (pad with silence) so vocal lands on the beat.
     ro_map = {}
-    ro_voices = {}
     for r in ROLE_VOCALS:
         arrs = groups.get(r) or []
         if arrs:
-            ro_voices[r] = list(arrs)
             ro_map[r] = _sum(arrs)
             if len(arrs) > 1:
                 try:
@@ -2331,11 +2329,12 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
     except Exception as _ae:
         rep['vocal_alignment_error'] = str(_ae)[:150]
 
-    try:
-        rep["voice_sheet"] = _mix_sheet(groups, beat, sr)
-    except Exception as _se2:
-        rep["voice_sheet_error"] = str(_se2)[:150]
     _match_role_levels(ro_map, sr, rep)
+    try:
+        rep["levels_prechain_lufs"] = {r: round(float(integrated_lufs(ro_map[r], sr)), 1)
+                                       for r in ro_map if ro_map[r] is not None}
+    except Exception as _e1:
+        rep["levels_prechain_error"] = str(_e1)[:120]
     rep["mode"] = "two_track" if len(beats) == 1 else "stems"
     rep["roles"] = {r: len(groups.get(r) or []) for r in ROLE_VOCALS if groups.get(r)}
     bpm, _bpm_conf = detect_tempo(_mono(beat), sr, with_conf=True)
@@ -2374,32 +2373,7 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
         except Exception as _e:
             rep.setdefault('noise_clean', {})[r] = 'failed: ' + str(_e)[:80]
         # ──────────────────────
-        y = None
-        _vs = ro_voices.get(r) or []
-        if r in ("adlib", "backing") and len(_vs) >= 2:
-            try:
-                _lead_post = _act_db(_pre["lead"], sr) if "lead" in _pre else None
-                _lead_in = _act_db(ro_map["lead"], sr) if "lead" in ro_map else None
-                _ys = []
-                for _v in _vs:
-                    try:
-                        _v, _ncr = noise_clean.clean(_v, sr, role=r)
-                    except Exception:
-                        pass
-                    if _lead_in is not None:
-                        _pg = float(np.clip((_lead_in - 6.0) - _act_db(_v, sr), -12.0, 12.0))
-                        _v = (_v * (10.0 ** (_pg / 20.0))).astype(np.float32)
-                    _yv, mv = _role_chain(_v, sr, st, r)
-                    _ys.append(_yv)
-                _off = 4.0 if r == "backing" else 8.0
-                _gdb = (_lead_post if _lead_post is not None else -20.0) - _off
-                y = stack_voices(_ys, sr, _gdb)
-                rep.setdefault("voice_stack", {})[r] = {"voices": len(_vs), "group_db": round(_gdb, 1)}
-            except Exception as _se:
-                y = None
-                rep.setdefault("voice_stack_error", {})[r] = str(_se)[:150]
-        if y is None:
-            y, mv = _role_chain(ro_map[r], sr, st, r)
+        y, mv = _role_chain(ro_map[r], sr, st, r)
         if r == "lead":
             pass  # dry lead stays mono/centered. Width lives on the wet return.
         if ROLE_TREAT[r]["width"] != 1.0:
@@ -2407,6 +2381,13 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
         _pre[r] = y
         parts.append(y); moves[r] = mv
     core = _sum(parts)   # dry sum: polish, raise and _dry_voc all read this
+    try:
+        _lv = {r: round(float(integrated_lufs(_pre[r], sr)), 1) for r in _pre}
+        rep["stage_levels"] = {"after_chain_lufs": _lv}
+        if "lead" in _lv:
+            rep["stage_levels"]["vs_lead_db"] = {k: round(v - _lv["lead"], 1) for k, v in _lv.items() if k != "lead"}
+    except Exception as _e2:
+        rep["stage_levels_error"] = str(_e2)[:120]
     if polish is not None:
         try:
             _sh = core.shape
@@ -2439,6 +2420,11 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
     _dry_voc = core.copy()
     core, _info = _role_buses(_pre, sr, bpm, raised, beat=beat, fx_plans=_fx_plans)
     core = _asake_add_group(core, _pre, sr, bpm, rep)
+    try:
+        rep["vocal_bus_stages"] = {"dry_sum": round(float(integrated_lufs(_dry_voc, sr)), 1),
+                                   "after_buses": round(float(integrated_lufs(core, sr)), 1)}
+    except Exception as _p1:
+        rep["vocal_bus_stages_error"] = str(_p1)[:120]
 
     # --- LIVE SONG SECTION DETECTION ---
     try:
@@ -2493,9 +2479,25 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
     if side_ids:
         dbl = _double(_sum([ro_map[r] for r in side_ids]), sr)
         if dbl is not None:
+            try:
+                _lf = lambda x: round(float(integrated_lufs(x, sr)), 1)
+                _dl, _ll = _lf(dbl), _lf(_pre["lead"])
+                rep["double_probe"] = {
+                    "double_lufs": _dl,
+                    "lead_chain_lufs": _ll,
+                    "double_vs_lead_db": round(_dl - _ll, 1),
+                    "vocal_bus_before_double_lufs": _lf(core),
+                    "lead_boost_est_uncorrelated_db": round(10.0 * np.log10(1.0 + 10.0 ** ((_dl - _ll) / 10.0)), 1),
+                }
+            except Exception as _p2:
+                rep["double_probe_error"] = str(_p2)[:120]
             n = max(core.shape[1], dbl.shape[1])
             core = (_pad(core, n) + _pad(dbl, n)).astype(np.float32)
             rep["double"] = True
+            try:
+                rep.setdefault("vocal_bus_stages", {})["after_double"] = round(float(integrated_lufs(core, sr)), 1)
+            except Exception:
+                pass
             rep["double_kind"] = _DBL.get("kind", "")
         else:
             rep["double"] = False
@@ -2515,6 +2517,10 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
         rep["vocal_polish_error"] = str(_pol_err)[:120]
         ducked = _band_carve(beat, _dry_voc, sr)  # Fallback to old carve
     # ──────────────────────────────────────────────────────────────────────
+    try:
+        rep.setdefault("vocal_bus_stages", {})["after_polish"] = round(float(integrated_lufs(core, sr)), 1)
+    except Exception:
+        pass
     plan, vpres, post = {}, None, None
     tries = 1
 
@@ -2554,6 +2560,14 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
     mixed = _widen(mixed, sr, _w)   # AUDIO PATH UNCHANGED
     mixed = _headroom(mixed)
     rep["check"] = verify(mixed, sr, core, ducked)
+    try:
+        _lf2 = lambda x: float(integrated_lufs(x, sr))
+        _mm = ((mixed[0] + mixed[1]) * 0.5).astype(np.float32)
+        _cm = ((core[0] + core[1]) * 0.5).astype(np.float32)
+        rep["mono_fold"] = {"mix_loss_db": round(_lf2(_mm) - _lf2(mixed), 1),
+                            "vocal_bus_loss_db": round(_lf2(_cm) - _lf2(core), 1)}
+    except Exception as _p5:
+        rep["mono_fold_error"] = str(_p5)[:120]
     if "_vocal_space_used" in _PRESET:
         rep["vocal_space_used"] = True
     if "vocal_space_rep" in _PRESET:
@@ -2662,149 +2676,6 @@ def _exciter(x, sr):
     except Exception as _e:
         _EXC_LAST["error"] = str(_e)[:200]
         return x
-
-
-def _act_db(x, sr, floor=-45.0):
-    m = np.asarray(x, dtype=np.float32)
-    m = m.mean(axis=0) if m.ndim == 2 else m
-    n = max(1, int(0.05 * sr)); k = len(m) // n
-    if k == 0:
-        return -120.0
-    q = np.mean(m[:k * n].reshape(k, n) ** 2, axis=1) + 1e-12
-    a = q[10 * np.log10(q) > floor]
-    return float(10 * np.log10(a.mean())) if len(a) else -120.0
-
-
-def stack_voices(voices, sr, group_db):
-    """Each voice: own level, own pan slot, Haas offset, lows kept centered.
-    group_db = active level the whole stack should reach."""
-    from pedalboard import Pedalboard, LowpassFilter
-    vs = [(np.asarray(v, dtype=np.float32), _act_db(v, sr)) for v in voices if v is not None and np.size(v)]
-    vs = [(v, d) for v, d in vs if d > -60.0]
-    n = len(vs)
-    if n == 0:
-        return None
-    vs.sort(key=lambda t: -t[1])
-    pos = [0.0] if n == 1 else ([-0.55, 0.55] if n == 2 else list(np.linspace(-0.7, 0.7, n)))
-    order = sorted(range(n), key=lambda i: abs(pos[i]))
-    per_voice = group_db - 10 * np.log10(n)
-    L = max(v.shape[-1] for v, _ in vs)
-    out = np.zeros((2, L), np.float32)
-    for rank, (v, d) in enumerate(vs):
-        pn = pos[order[rank]]
-        g = 10 ** (float(np.clip(per_voice - d, -12.0, 12.0)) / 20.0)
-        mono = ((v.mean(axis=0) if v.ndim == 2 else v) * g).astype(np.float32)
-        low = Pedalboard([LowpassFilter(150.0)])(mono[None, :], sr)[0].astype(np.float32)
-        hi = mono - low
-        ang = (pn + 1.0) * np.pi / 4.0
-        hl, hr = hi * np.cos(ang), hi * np.sin(ang)
-        k = int(sr * (0.005 + 0.002 * rank)) if abs(pn) > 0.1 else 0
-        if k:
-            if pn > 0:
-                hl = np.concatenate([np.zeros(k, np.float32), hl])[:len(hl)]
-            else:
-                hr = np.concatenate([np.zeros(k, np.float32), hr])[:len(hr)]
-        out[0, :len(mono)] += (low * 0.7071 + hl).astype(np.float32)
-        out[1, :len(mono)] += (low * 0.7071 + hr).astype(np.float32)
-    return out
-
-
-def _band_edges(sr, f0=50.0):
-    r = 2.0 ** (1.0 / 3.0)
-    e = [f0]
-    while e[-1] * r < sr / 2.0:
-        e.append(e[-1] * r)
-    return np.array(e)
-
-
-def _frames_pow(x, nfft):
-    m = np.asarray(x, dtype=np.float32)
-    m = m.mean(axis=0) if m.ndim == 2 else m
-    k = len(m) // nfft
-    if k == 0:
-        return None
-    fr = m[:k * nfft].reshape(k, nfft) * np.hanning(nfft).astype(np.float32)
-    return np.abs(np.fft.rfft(fr, axis=1)) ** 2
-
-
-def _image(a):
-    a = np.asarray(a)
-    if a.ndim == 2 and a.shape[0] >= 2:
-        L, R = a[0].astype(np.float64), a[1].astype(np.float64)
-    else:
-        L = R = a.reshape(-1).astype(np.float64)
-    el, er = float(L @ L) + 1e-12, float(R @ R) + 1e-12
-    sd, sm = float((L - R) @ (L - R)), float((L + R) @ (L + R))
-    return {"pan": round((er ** 0.5 - el ** 0.5) / (er ** 0.5 + el ** 0.5), 3),
-            "lr_corr": round(float(L @ R) / (el * er) ** 0.5, 3),
-            "side_vs_mid_db": round(10 * np.log10((sd + 1e-12) / (sm + 1e-12)), 1)}
-
-
-def _mix_sheet(groups, beat, sr, nfft=4096):
-    """Measurement only: nothing in the audio changes."""
-    f = np.fft.rfftfreq(nfft, 1.0 / sr)
-    edges = _band_edges(sr)
-    fc = np.sqrt(edges[:-1] * edges[1:])
-
-    def bands(P):
-        out = np.zeros((P.shape[0], len(fc)))
-        for i in range(len(fc)):
-            sel = (f >= edges[i]) & (f < edges[i + 1])
-            if sel.any():
-                out[:, i] = P[:, sel].sum(axis=1)
-        return out
-
-    def active(P):
-        e = P.sum(axis=1)
-        return e >= e.mean() * 0.1      # relative gate, 10 dB under the mean (BS.1770 style)
-
-    def wlog(bv, bo):
-        w = bv / (bv.sum() + 1e-12)
-        return round(float((w * 10 * np.log10((bv + 1e-12) / (bo + 1e-12))).sum()), 1)
-
-    sheet = {}
-    Pb = _frames_pow(beat, nfft) if beat is not None else None
-    Ls = groups.get("lead") or []
-    Pl = _frames_pow(_sum(Ls), nfft) if Ls else None
-    if beat is not None:
-        sheet["beat"] = _image(beat)
-    Bl = None
-    if Pl is not None:
-        al = active(Pl)
-        if al.any():
-            Bl = bands(Pl[al]).mean(axis=0)
-            lev = 10 * np.log10(Pl.sum(axis=1)[al] + 1e-12)
-            sheet["lead_loudness_sd_db"] = round(float(np.std(lev)), 1)
-    for role in ("lead", "adlib", "backing"):
-        rows_out = []
-        for a in groups.get(role) or []:
-            d = _image(a)
-            try:
-                d["lufs"] = round(float(integrated_lufs(a, sr)), 1)
-            except Exception:
-                d["lufs"] = None
-            P = _frames_pow(a, nfft)
-            if P is not None:
-                act = active(P)
-                d["active_pct"] = round(100.0 * float(act.mean()), 1)
-                if act.any():
-                    Bv = bands(P[act]).mean(axis=0)
-                    w = Bv / (Bv.sum() + 1e-12)
-                    d["centroid_hz"] = int(float((fc * w).sum()))
-                    idx = np.where(act)[0]
-                    if Pb is not None:
-                        r = idx[idx < Pb.shape[0]]
-                        if len(r):
-                            d["vs_beat_db"] = wlog(bands(P[r]).mean(axis=0), bands(Pb[r]).mean(axis=0))
-                    if Bl is not None and role != "lead":
-                        d["overlap_lead"] = round(float(np.minimum(w, Bl / (Bl.sum() + 1e-12)).sum()), 2)
-                        r = idx[idx < Pl.shape[0]]
-                        if len(r):
-                            d["vs_lead_db"] = wlog(bands(P[r]).mean(axis=0), bands(Pl[r]).mean(axis=0))
-            rows_out.append(d)
-        if rows_out:
-            sheet[role] = rows_out
-    return sheet
 
 
 def _match_role_levels(ro_map, sr, rep):

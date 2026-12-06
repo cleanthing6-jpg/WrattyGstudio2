@@ -40,7 +40,7 @@ def _r2():
 
 
 def r2_enabled():
-    return bool(R2_ACCOUNT and R2_KEY and R2_SECRET and R2_BUCKET)
+    return False  # DISABLED FOR SPEED
 
 
 def volume_enabled():
