@@ -2189,9 +2189,11 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
     beat = _sum(beats) if beats else None
     # Shift BEAT later (pad with silence) so vocal lands on the beat.
     ro_map = {}
+    ro_voices = {}
     for r in ROLE_VOCALS:
         arrs = groups.get(r) or []
         if arrs:
+            ro_voices[r] = list(arrs)
             ro_map[r] = _sum(arrs)
             if len(arrs) > 1:
                 try:
@@ -2368,7 +2370,32 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
         except Exception as _e:
             rep.setdefault('noise_clean', {})[r] = 'failed: ' + str(_e)[:80]
         # ──────────────────────
-        y, mv = _role_chain(ro_map[r], sr, st, r)
+        y = None
+        _vs = ro_voices.get(r) or []
+        if r in ("adlib", "backing") and len(_vs) >= 2:
+            try:
+                _lead_post = _act_db(_pre["lead"], sr) if "lead" in _pre else None
+                _lead_in = _act_db(ro_map["lead"], sr) if "lead" in ro_map else None
+                _ys = []
+                for _v in _vs:
+                    try:
+                        _v, _ncr = noise_clean.clean(_v, sr, role=r)
+                    except Exception:
+                        pass
+                    if _lead_in is not None:
+                        _pg = float(np.clip((_lead_in - 6.0) - _act_db(_v, sr), -12.0, 12.0))
+                        _v = (_v * (10.0 ** (_pg / 20.0))).astype(np.float32)
+                    _yv, mv = _role_chain(_v, sr, st, r)
+                    _ys.append(_yv)
+                _off = 4.0 if r == "backing" else 8.0
+                _gdb = (_lead_post if _lead_post is not None else -20.0) - _off
+                y = stack_voices(_ys, sr, _gdb)
+                rep.setdefault("voice_stack", {})[r] = {"voices": len(_vs), "group_db": round(_gdb, 1)}
+            except Exception as _se:
+                y = None
+                rep.setdefault("voice_stack_error", {})[r] = str(_se)[:150]
+        if y is None:
+            y, mv = _role_chain(ro_map[r], sr, st, r)
         if r == "lead":
             pass  # dry lead stays mono/centered. Width lives on the wet return.
         if ROLE_TREAT[r]["width"] != 1.0:
@@ -2631,6 +2658,51 @@ def _exciter(x, sr):
     except Exception as _e:
         _EXC_LAST["error"] = str(_e)[:200]
         return x
+
+
+def _act_db(x, sr, floor=-45.0):
+    m = np.asarray(x, dtype=np.float32)
+    m = m.mean(axis=0) if m.ndim == 2 else m
+    n = max(1, int(0.05 * sr)); k = len(m) // n
+    if k == 0:
+        return -120.0
+    q = np.mean(m[:k * n].reshape(k, n) ** 2, axis=1) + 1e-12
+    a = q[10 * np.log10(q) > floor]
+    return float(10 * np.log10(a.mean())) if len(a) else -120.0
+
+
+def stack_voices(voices, sr, group_db):
+    """Each voice: own level, own pan slot, Haas offset, lows kept centered.
+    group_db = active level the whole stack should reach."""
+    from pedalboard import Pedalboard, LowpassFilter
+    vs = [(np.asarray(v, dtype=np.float32), _act_db(v, sr)) for v in voices if v is not None and np.size(v)]
+    vs = [(v, d) for v, d in vs if d > -60.0]
+    n = len(vs)
+    if n == 0:
+        return None
+    vs.sort(key=lambda t: -t[1])
+    pos = [0.0] if n == 1 else ([-0.55, 0.55] if n == 2 else list(np.linspace(-0.7, 0.7, n)))
+    order = sorted(range(n), key=lambda i: abs(pos[i]))
+    per_voice = group_db - 10 * np.log10(n)
+    L = max(v.shape[-1] for v, _ in vs)
+    out = np.zeros((2, L), np.float32)
+    for rank, (v, d) in enumerate(vs):
+        pn = pos[order[rank]]
+        g = 10 ** (float(np.clip(per_voice - d, -12.0, 12.0)) / 20.0)
+        mono = ((v.mean(axis=0) if v.ndim == 2 else v) * g).astype(np.float32)
+        low = Pedalboard([LowpassFilter(150.0)])(mono[None, :], sr)[0].astype(np.float32)
+        hi = mono - low
+        ang = (pn + 1.0) * np.pi / 4.0
+        hl, hr = hi * np.cos(ang), hi * np.sin(ang)
+        k = int(sr * (0.005 + 0.002 * rank)) if abs(pn) > 0.1 else 0
+        if k:
+            if pn > 0:
+                hl = np.concatenate([np.zeros(k, np.float32), hl])[:len(hl)]
+            else:
+                hr = np.concatenate([np.zeros(k, np.float32), hr])[:len(hr)]
+        out[0, :len(mono)] += (low * 0.7071 + hl).astype(np.float32)
+        out[1, :len(mono)] += (low * 0.7071 + hr).astype(np.float32)
+    return out
 
 
 def _match_role_levels(ro_map, sr, rep):

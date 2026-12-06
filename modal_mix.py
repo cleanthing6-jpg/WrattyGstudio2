@@ -9,7 +9,7 @@ image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("libsndfile1", "ca-certificates")
     .pip_install("numpy", "scipy", "numba", "pedalboard>=0.9.25", "requests", "fastapi", "soundfile", "boto3", "urllib3", "certifi")
-    .add_local_dir("fx-api/api", remote_path="/root/api")
+    .add_local_dir("fx-api/api", remote_path="/root/api", ignore=["**/*.bak", "**/*.bak-*", "**/*.log", "**/*.zip", "**/*.tar.gz", "**/__pycache__", "**/tmp", "**/test_*", "**/old_*", "*.wav", "*.mp3", "*.flac", "!irs/*.wav"])
 )
 
 SECRET = modal.Secret.from_name("wratty-mix")
