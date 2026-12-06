@@ -2331,6 +2331,10 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
     except Exception as _ae:
         rep['vocal_alignment_error'] = str(_ae)[:150]
 
+    try:
+        rep["voice_sheet"] = _mix_sheet(groups, beat, sr)
+    except Exception as _se2:
+        rep["voice_sheet_error"] = str(_se2)[:150]
     _match_role_levels(ro_map, sr, rep)
     rep["mode"] = "two_track" if len(beats) == 1 else "stems"
     rep["roles"] = {r: len(groups.get(r) or []) for r in ROLE_VOCALS if groups.get(r)}
@@ -2703,6 +2707,104 @@ def stack_voices(voices, sr, group_db):
         out[0, :len(mono)] += (low * 0.7071 + hl).astype(np.float32)
         out[1, :len(mono)] += (low * 0.7071 + hr).astype(np.float32)
     return out
+
+
+def _band_edges(sr, f0=50.0):
+    r = 2.0 ** (1.0 / 3.0)
+    e = [f0]
+    while e[-1] * r < sr / 2.0:
+        e.append(e[-1] * r)
+    return np.array(e)
+
+
+def _frames_pow(x, nfft):
+    m = np.asarray(x, dtype=np.float32)
+    m = m.mean(axis=0) if m.ndim == 2 else m
+    k = len(m) // nfft
+    if k == 0:
+        return None
+    fr = m[:k * nfft].reshape(k, nfft) * np.hanning(nfft).astype(np.float32)
+    return np.abs(np.fft.rfft(fr, axis=1)) ** 2
+
+
+def _image(a):
+    a = np.asarray(a)
+    if a.ndim == 2 and a.shape[0] >= 2:
+        L, R = a[0].astype(np.float64), a[1].astype(np.float64)
+    else:
+        L = R = a.reshape(-1).astype(np.float64)
+    el, er = float(L @ L) + 1e-12, float(R @ R) + 1e-12
+    sd, sm = float((L - R) @ (L - R)), float((L + R) @ (L + R))
+    return {"pan": round((er ** 0.5 - el ** 0.5) / (er ** 0.5 + el ** 0.5), 3),
+            "lr_corr": round(float(L @ R) / (el * er) ** 0.5, 3),
+            "side_vs_mid_db": round(10 * np.log10((sd + 1e-12) / (sm + 1e-12)), 1)}
+
+
+def _mix_sheet(groups, beat, sr, nfft=4096):
+    """Measurement only: nothing in the audio changes."""
+    f = np.fft.rfftfreq(nfft, 1.0 / sr)
+    edges = _band_edges(sr)
+    fc = np.sqrt(edges[:-1] * edges[1:])
+
+    def bands(P):
+        out = np.zeros((P.shape[0], len(fc)))
+        for i in range(len(fc)):
+            sel = (f >= edges[i]) & (f < edges[i + 1])
+            if sel.any():
+                out[:, i] = P[:, sel].sum(axis=1)
+        return out
+
+    def active(P):
+        e = P.sum(axis=1)
+        return e >= e.mean() * 0.1      # relative gate, 10 dB under the mean (BS.1770 style)
+
+    def wlog(bv, bo):
+        w = bv / (bv.sum() + 1e-12)
+        return round(float((w * 10 * np.log10((bv + 1e-12) / (bo + 1e-12))).sum()), 1)
+
+    sheet = {}
+    Pb = _frames_pow(beat, nfft) if beat is not None else None
+    Ls = groups.get("lead") or []
+    Pl = _frames_pow(_sum(Ls), nfft) if Ls else None
+    if beat is not None:
+        sheet["beat"] = _image(beat)
+    Bl = None
+    if Pl is not None:
+        al = active(Pl)
+        if al.any():
+            Bl = bands(Pl[al]).mean(axis=0)
+            lev = 10 * np.log10(Pl.sum(axis=1)[al] + 1e-12)
+            sheet["lead_loudness_sd_db"] = round(float(np.std(lev)), 1)
+    for role in ("lead", "adlib", "backing"):
+        rows_out = []
+        for a in groups.get(role) or []:
+            d = _image(a)
+            try:
+                d["lufs"] = round(float(integrated_lufs(a, sr)), 1)
+            except Exception:
+                d["lufs"] = None
+            P = _frames_pow(a, nfft)
+            if P is not None:
+                act = active(P)
+                d["active_pct"] = round(100.0 * float(act.mean()), 1)
+                if act.any():
+                    Bv = bands(P[act]).mean(axis=0)
+                    w = Bv / (Bv.sum() + 1e-12)
+                    d["centroid_hz"] = int(float((fc * w).sum()))
+                    idx = np.where(act)[0]
+                    if Pb is not None:
+                        r = idx[idx < Pb.shape[0]]
+                        if len(r):
+                            d["vs_beat_db"] = wlog(bands(P[r]).mean(axis=0), bands(Pb[r]).mean(axis=0))
+                    if Bl is not None and role != "lead":
+                        d["overlap_lead"] = round(float(np.minimum(w, Bl / (Bl.sum() + 1e-12)).sum()), 2)
+                        r = idx[idx < Pl.shape[0]]
+                        if len(r):
+                            d["vs_lead_db"] = wlog(bands(P[r]).mean(axis=0), bands(Pl[r]).mean(axis=0))
+            rows_out.append(d)
+        if rows_out:
+            sheet[role] = rows_out
+    return sheet
 
 
 def _match_role_levels(ro_map, sr, rep):
