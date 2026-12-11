@@ -52,7 +52,7 @@ def tune_job(job_id: str, vocal_url: str, beat_url: str = None, preset: str = No
             genre=preset or "afrobeats", 
             beat=beat_data, 
             beat_sr=beat_sr,
-            key=manual_key
+            key=None
         )
 
         progress_dict[job_id] = {"status": "running", "pct": 85, "stage": "Rendering..."}
@@ -82,7 +82,10 @@ def tune_job(job_id: str, vocal_url: str, beat_url: str = None, preset: str = No
             "url": f"https://wrattyg--wratty-files-web.modal.run/f/fx/tuned-{job_id}.wav",
             "detectedKey": result.key,
             "pianoRoll": notes_list,
-            "notes": len(notes_list)
+            "notes": len(notes_list),
+            "keySource": result.info.get("key_source"),
+            "keyUncertain": bool(result.info.get("key_uncertain")),
+            "warnings": list(result.warnings)
         }
         progress_dict[job_id] = payload
         return payload

@@ -41,6 +41,36 @@ def _adapt(st: Settings, q: Q.Quality, voiced_conf_mean: float, singer_err: floa
         s.flex_cents = max(s.flex_cents, 14.0)
     return s
 
+def _joint_key(theory, chromas):
+    """Score all 24 keys against every source (beat chroma, vocal pitch classes). Each source is weighted
+    by how concentrated (non-flat) it is, so a key has to fit both to win and a flat source barely votes."""
+    profs = (("major", theory.KK_MAJOR), ("minor", theory.KK_MINOR))
+    ws, ps = [], []
+    for c in chromas:
+        p = np.clip(np.nan_to_num(np.asarray(c, dtype=float)), 0.0, None)
+        s = p.sum()
+        if s <= 1e-12:
+            continue
+        p = p / s
+        ent = -float(np.sum(p * np.log(p + 1e-12)))
+        ws.append(max(1e-3, 1.0 - ent / np.log(12.0))); ps.append(p)
+    if not ps:
+        return theory.detect_key(np.ones(12))
+    scores = []
+    for k in range(12):
+        for mode, prof in profs:
+            r = 0.0
+            for w, p in zip(ws, ps):
+                cc = np.corrcoef(p, np.roll(prof, k))[0, 1]
+                r += w * (0.0 if np.isnan(cc) else cc)
+            scores.append((r / sum(ws), k, mode))
+    scores.sort(reverse=True)
+    best = scores[0]
+    rel = (best[1] + (9 if best[2] == "major" else 3)) % 12
+    runner = next(s for s in scores[1:] if not (s[1] == rel and s[2] != best[2]))
+    return theory.KeyEstimate(best[1], best[2], float(best[0]), float(best[0] - runner[0]))
+
+
 class VocalTuner:
     def __init__(self, hop_ms: float = 5.0):
         self.hop_ms = hop_ms
@@ -91,19 +121,25 @@ class VocalTuner:
         if key is None:
             ke_v = theory.detect_key(vhist)
             ke = ke_v; key_src = "vocal"
+            info["key_vocal"] = ke_v.name
             if beat is not None:
                 ch = theory.chroma_from_audio(dsp.to_mono(beat), beat_sr or sr, tuning_cents)
                 ke_b = theory.detect_key(ch)
-                info["key_beat"] = ke_b.name; info["key_vocal"] = ke_v.name
+                info["key_beat"] = ke_b.name
                 info["key_beat_score"] = ke_b.score; info["key_beat_margin"] = ke_b.margin
-                if ke_b.score >= 0.60 and ke_b.margin >= 0.04:
-                    ke = ke_b; key_src = "beat"
-                else:
-                    warnings.append("beat key is ambiguous; using the vocal's own pitch-class profile")
+                ke = _joint_key(theory, [ch, vhist]); key_src = "beat+vocal"
+                info["key_joint_score"] = ke.score; info["key_joint_margin"] = ke.margin
+                agree = bool(np.array_equal(theory.scale_mask(ke_b.key, ke_b.mode), theory.scale_mask(ke_v.key, ke_v.mode)))
+                info["key_sources_agree"] = agree
+                if not agree:
+                    info["key_uncertain"] = True
+                    warnings.append("beat key and vocal key disagree; judged both together and held correction back by how well the vocal fits the chosen scale")
             else:
-                info["key_vocal"] = ke_v.name
                 if ke_v.margin < 0.03:
-                    warnings.append("key estimated from the vocal alone and is ambiguous - supply `key`/`mode` or a beat")
+                    info["key_uncertain"] = True
+                    warnings.append("key estimated from the vocal alone and is ambiguous - no beat was supplied to cross-check it")
+            _vh = np.clip(np.nan_to_num(np.asarray(vhist, dtype=float)), 0.0, None)
+            info["vocal_fit"] = float(_vh[theory.scale_mask(ke.key, ke.mode)].sum() / (_vh.sum() + 1e-12))
             key, mode = ke.key, ke.mode
         mode = mode or "major"
         base = scale or mode
@@ -126,6 +162,8 @@ class VocalTuner:
         singer_err = float(np.median(errs)) if len(errs) else 0.0
         if adaptive:
             st = _adapt(st, qual, float(track.conf[v].mean()), singer_err, warnings)
+        if info.get("key_uncertain"):
+            st = replace(st, amount=st.amount * info.get("vocal_fit", 1.0))
         if singer_err > 42:
             warnings.append(f"vocal sits ~{singer_err:.0f} c from the chosen grid on average; check key / reference or expect heavy correction")
         corr = compute_correction(track.f0, track.conf, v, hop_s, allowed, tuning_cents, key, mode, st)
