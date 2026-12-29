@@ -1744,7 +1744,7 @@ def _role_buses(pre, sr, bpm, raised, beat=None, fx_plans=None, reverb_level=1.0
             # TRY NEW vocal_space PATCH
             try:
                 import vocal_space
-                _bus, _vs_rep = _pb_space(vocal_space, y, sr, bpm, r, beat, _pl + (reverb_level - 1.0) * 0.75, pre)
+                _bus, _vs_rep = _pb_space(vocal_space, y, sr, bpm, r, beat, _pl + (reverb_level - 1.0) * (0.75 if r == "lead" else 0.2), pre)
                 y = y + _bus  # Additive bus: dry vocal + wet space
                 _ms, _kind = 0, "vocal_space"
                 _PRESET["_vocal_space_used"] = True
@@ -2026,7 +2026,7 @@ def _role_chain(voc, sr, st, role):
             moves.append(["clip-gain-error", str(_cge)[:80]])
 
     # --- Adaptive phrase/word clip gain, before the compressor
-    if _NEW["phrase_level"] and role in ("lead", "adlib", "backing"):
+    if _NEW["phrase_level"] and role in ("lead", "adlib"):
         try:
             import human_engineer
             voc, _lr = human_engineer.level_phrases(voc, sr)
