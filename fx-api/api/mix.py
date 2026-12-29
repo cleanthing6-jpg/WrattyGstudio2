@@ -540,8 +540,9 @@ def do_mix(stems, loud, jid, max_sec=0, preset="neutral", reverb_level=1.0):
             try:
                 import master_bus as _mbus
                 _is_master = (mode == "master")
-                _y, _mrep = _mbus.master(
-                    mixed, sr, preset="afrobeats",
+                _fn = __import__("adaptive_master").master_adaptive if want == "HIGH" else _mbus.master
+                _y, _mrep = _fn(
+                    mixed, sr, preset="afrobeats", ref_eq="piano" not in str(preset).lower(),
                     lufs=float(tgt), ceil=float(auto.CEILING_DB),
                     eq=0.0 if _is_master else 0.5,
                     mb=0.4 if _is_master else 1.0,
@@ -555,7 +556,7 @@ def do_mix(stems, loud, jid, max_sec=0, preset="neutral", reverb_level=1.0):
                 _out = _mrep.get("output", {})
                 _chk = {"shape": bool(_y.shape == mixed.shape), "finite": bool(np.isfinite(_y).all()),
                         "tp": bool(_out.get("true_peak_dbtp", 99.0) <= float(auto.CEILING_DB) + 0.3),
-                        "lufs": bool(abs(float(_out.get("lufs", -99.0)) - float(tgt)) <= 1.5)}
+                        "lufs": bool(abs(float(_out.get("lufs", -99.0)) - float(_mrep.get("adaptive_loudness", {}).get("chosen", tgt))) <= 1.5)}
                 if all(_chk.values()):
                     mixed = _y
                     _mb_tp = float(_out["true_peak_dbtp"])

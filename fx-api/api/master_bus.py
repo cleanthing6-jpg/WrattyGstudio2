@@ -162,7 +162,7 @@ def _compress(sig, det, sr, maxgr, ratio, knee, att, rel, rms_ms, pct, dual_rele
     gain = np.interp(np.arange(N), (np.arange(len(g)) + 0.5) * hop, 10 ** (-g / 20))
     return gain, g
 
-def stage_eq(x, sr, strength, rep, curve=None):
+def stage_eq(x, sr, strength, rep, curve=None, protect_low=False):
     curve = REF_MEDIAN if curve is None else curve
     cur = _ltas(x, sr)
     gap = curve - cur
@@ -176,6 +176,7 @@ def stage_eq(x, sr, strength, rep, curve=None):
     g[CENTERS < 45] = np.minimum(g[CENTERS < 45], 0.0)
     g[CENTERS > 10000] = np.clip(g[CENTERS > 10000], -2.0, 1.5)
     g = np.clip(g, -3.0, 3.0)
+    if protect_low: g[CENTERS <= 125] = np.maximum(g[CENTERS <= 125], 0.0)
     rep["eq_db"] = {str(int(c)): round(float(v), 2) for c, v in zip(CENTERS, g) if abs(v) >= 0.2}
     if np.abs(g).max() < 0.2: return x
     fg = np.geomspace(20.0, sr / 2 * 0.999, 400)
@@ -282,6 +283,51 @@ def stage_stereo(x, sr, adapt, rep, bass_mono_hz=120.0, width_min=0.9, side_targ
     rep["stereo"] = {"bass_mono_hz": bass_mono_hz, "side_db_before_width": round(cur, 1), "width": round(width, 2)}
     S = S * width
     return np.stack([M + S, M - S])
+
+def _click_probe(x, sr):
+    """Kick 'click': how far the 1.5-5 kHz attack stands above the <150 Hz body at each kick onset (median, dB)."""
+    M = np.clip(np.asarray(x, dtype=np.float64).mean(axis=0), -3.0, 3.0)
+    d = max(1, int(round(0.001 * sr)))
+    lo = sg.sosfilt(sg.butter(4, 150.0, btype="low", fs=sr, output="sos"), M)
+    mid = sg.sosfilt(sg.butter(4, [1500.0, 5000.0], btype="band", fs=sr, output="sos"), M)
+    env = np.sqrt(ndimage.uniform_filter1d(lo ** 2, size=d * 4, mode="nearest"))[::d]
+    envm = np.sqrt(ndimage.uniform_filter1d(mid ** 2, size=d * 2, mode="nearest"))[::d]
+    e = 20 * np.log10(env + 1e-12)
+    on = np.maximum(np.diff(e), 0.0); on = on - on.mean()
+    pk, _ = sg.find_peaks(on, height=np.percentile(on, 96), distance=130)
+    vals = [20 * np.log10(envm[q:q + 30].max() + 1e-12) - 20 * np.log10(env[q:q + 60].max() + 1e-12)
+            for q in pk if len(envm[q:q + 30]) == 30 and len(env[q:q + 60]) == 60]
+    return (float(np.median(vals)) if len(vals) >= 8 else None), pk, d
+
+def stage_click_restore(x, sr, ref_click, rep, max_db=3.0):
+    """Give back the kick attack the earlier master stages took away. The target is the song's own input click, so nothing is fixed."""
+    if ref_click is None or not (-30.0 < ref_click < -2.0):
+        rep["click_restore"] = {"action": "skipped (no clear kick hits in the input)"}
+        return x
+    cur, pk, d = _click_probe(x, sr)
+    if cur is None or len(pk) < 8:
+        rep["click_restore"] = {"action": "skipped (no clear kick hits)"}
+        return x
+    deficit = ref_click - cur
+    info = {"input_click_db": round(ref_click, 2), "before_db": round(cur, 2)}
+    if deficit <= 0.2:
+        info["action"] = "none (attack already within 0.2 dB of the input)"
+        rep["click_restore"] = info
+        return x
+    g_db = float(min(deficit, max_db))
+    N = x.shape[1]
+    shape = np.concatenate([np.linspace(0.0, 1.0, 4)[1:], np.ones(30), np.linspace(1.0, 0.0, 16)[1:]])
+    w = np.zeros(N // d + 64)
+    for q in pk:
+        a = max(0, q - 2); seg = shape[:len(w) - a]
+        w[a:a + len(seg)] = np.maximum(w[a:a + len(seg)], seg)
+    wf = np.interp(np.arange(N), (np.arange(len(w)) + 0.5) * d, w)
+    band = sg.sosfiltfilt(sg.butter(2, [1500.0, 5000.0], btype="band", fs=sr, output="sos"), x, axis=-1)
+    y = x + band * ((10 ** (g_db / 20) - 1.0) * wf)
+    after, _, _ = _click_probe(y, sr)
+    info.update(action="restored", boost_db=round(g_db, 2), after_db=None if after is None else round(after, 2), hits=int(len(pk)))
+    rep["click_restore"] = info
+    return y
 
 def _soft_clip(x, ceil_lin, clip_db):
     if clip_db <= 0: return x
@@ -458,12 +504,20 @@ def master(x, sr, preset="afrobeats", **over):
         if vgap > 3.0:
             rep["input_balance_warning"] = (f"0.8-2.5 kHz is {vgap:.1f} dB hotter than {p.get('ref')} reference masters: "
                                             "vocal is probably too loud against the beat, fix in the mix not the master")
-    y = stage_eq(xc, sr, p["eq"], rep, curve)
+    try:
+        _click_in = _click_probe(xc, sr)[0]
+    except Exception:
+        _click_in = None
+    y = stage_eq(xc, sr, p["eq"], rep, curve, bool(p.get("protect_low", False)))
     y = stage_multiband(y, sr, p["mb"], rep)
     y = stage_glue(y, sr, p["glue"], rep)
     y = stage_saturate(y, sr, p["sat"], rep)
     y = stage_top_trim(y, sr, float(p.get("top_trim", 0.0)), rep, curve if curve is not None else REF_MEDIAN, 0.5 if curve is not None else 3.0)
     y = stage_stereo(y, sr, p["adapt_width"], rep, width_min=float(p.get("width_min", 0.9)), side_target=float(prof["side_db"]) if prof else REF_SIDE_DB)
+    try:
+        y = stage_click_restore(y, sr, _click_in, rep)
+    except Exception as _ce:
+        rep["click_restore_error"] = str(_ce)[:80]
     y = stage_loudness(y, sr, p["lufs"], p["ceil"], p["clip"], p["max_gr"], rep, max_cut=p.get("max_cut"), plr_min=float(p.get("plr_floor", 9.2)) - 0.05)
     if prof is not None and float(p.get("corr_floor", 0.865)) > 0:      # reference-genre only; adaptive, usually a no-op
         y = stage_corr_guard(y, sr, float(p.get("corr_floor", 0.865)), rep)
@@ -478,3 +532,30 @@ def master(x, sr, preset="afrobeats", **over):
         try: rep["tone_out"] = _tone_probe(y, sr, curve)
         except Exception as _e: rep["tone_out_error"] = str(_e)[:80]
     return _from_cn(y, kind), rep
+
+
+def _low_metrics(x, sr):
+    """(sub level against the mids in dB, crest of the low end in dB)."""
+    M = _to_cn(x)[0].mean(axis=0)
+    band = lambda lo, hi: sg.sosfilt(sg.butter(4, [lo, hi], btype="band", fs=sr, output="sos"), M)
+    rms = lambda v: 10 * np.log10(np.mean(v ** 2) + 1e-20)
+    low = sg.sosfilt(sg.butter(4, 150.0, btype="low", fs=sr, output="sos"), M)
+    return rms(band(30.0, 70.0)) - rms(band(200.0, 4000.0)), 20 * np.log10(np.percentile(np.abs(low), 99.9) + 1e-12) - rms(low)
+
+
+def master_adaptive(x, sr, preset="afrobeats", targets=(-8.0, -8.5, -9.0, -9.5, -10.0), max_sub_loss=1.0, max_punch_loss=1.5, **over):
+    """Loudest target that keeps the input's sub balance and low-end punch. Falls back to the last target."""
+    sub0, punch0 = _low_metrics(x, sr)
+    ceil = float(over.get("ceil", -1.0))
+    tried = []
+    for t in targets:
+        o = dict(over, lufs=t, plr_floor=ceil - t, protect_low=True)
+        y, rep = master(x, sr, preset, **o)
+        sub1, punch1 = _low_metrics(y, sr)
+        out = rep.get("output", {}).get("lufs", -99.0)
+        row = {"target": t, "lufs": out, "sub_change_db": round(float(sub1 - sub0), 2), "punch_change_db": round(float(punch1 - punch0), 2)}
+        row["ok"] = bool(row["sub_change_db"] >= -max_sub_loss and row["punch_change_db"] >= -max_punch_loss and abs(out - t) <= 0.7)
+        tried.append(row)
+        if row["ok"]: break
+    rep["adaptive_loudness"] = {"chosen": t, "passed": tried[-1]["ok"], "tried": tried}
+    return y, rep

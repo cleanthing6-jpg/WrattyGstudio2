@@ -41,6 +41,9 @@ _NEW = {
     "parallel_ny":   False,
     "wrap3d":        False,
     "master_bus":    True,
+    "phrase_level":  True,
+    "long_declip":   True,
+    "smart_mud":     True,
 }
 from pedalboard import (
     Pedalboard, HighpassFilter, LowpassFilter, PeakFilter, HighShelfFilter, LowShelfFilter,
@@ -1392,6 +1395,313 @@ def _role_space(voc, sr, scale):
         return voc
 
 
+def _pb_lufs(x, sr):
+    try:
+        v = float(integrated_lufs(x, sr))
+        return v if np.isfinite(v) else -120.0
+    except Exception:
+        return -120.0
+
+
+def _pb_edges(sr, f0=50.0):
+    r = 2.0 ** (1.0 / 3.0)
+    e = [f0]
+    while e[-1] * r < sr / 2.0:
+        e.append(e[-1] * r)
+    return np.array(e)
+
+
+def _pb_frames(x, nfft):
+    m = np.asarray(x, dtype=np.float32)
+    m = m.mean(axis=0) if m.ndim == 2 else m
+    k = len(m) // nfft
+    if k == 0:
+        return None
+    fr = m[:k * nfft].reshape(k, nfft) * np.hanning(nfft).astype(np.float32)
+    return np.abs(np.fft.rfft(fr, axis=1)) ** 2
+
+
+def _pb_image(a):
+    a = np.asarray(a)
+    if a.ndim == 2 and a.shape[0] >= 2:
+        L, R = a[0].astype(np.float64), a[1].astype(np.float64)
+    else:
+        L = R = a.reshape(-1).astype(np.float64)
+    el, er = float(L @ L) + 1e-12, float(R @ R) + 1e-12
+    return (er ** 0.5 - el ** 0.5) / (er ** 0.5 + el ** 0.5)
+
+
+def _pb_bandw(x, sr, nfft=4096):
+    P = _pb_frames(x, nfft)
+    if P is None:
+        return None
+    f = np.fft.rfftfreq(nfft, 1.0 / sr)
+    ed = _pb_edges(sr)
+    e = P.sum(axis=1)
+    act = e >= e.mean() * 0.1
+    if not act.any():
+        return None
+    Pa = P[act]
+    bv = np.array([Pa[:, (f >= ed[i]) & (f < ed[i + 1])].sum() for i in range(len(ed) - 1)])
+    return bv / (bv.sum() + 1e-12)
+
+
+def _pb_field(beat, lead, sr, nfft=4096, nb=41):
+    b = np.asarray(beat, dtype=np.float32)
+    if b.ndim != 2 or b.shape[0] < 2:
+        return None
+    k = b.shape[1] // nfft
+    wl = _pb_bandw(lead, sr, nfft)
+    if k < 4 or wl is None:
+        return None
+    w = np.hanning(nfft).astype(np.float32)
+    FL = np.abs(np.fft.rfft(b[0, :k * nfft].reshape(k, nfft) * w, axis=1))
+    FR = np.abs(np.fft.rfft(b[1, :k * nfft].reshape(k, nfft) * w, axis=1))
+    f = np.fft.rfftfreq(nfft, 1.0 / sr)
+    ed = _pb_edges(sr)
+    bi = np.clip(np.searchsorted(ed, f, side="right") - 1, 0, len(ed) - 2)
+    pan = (FR - FL) / (FR + FL + 1e-9)
+    e = (FL ** 2 + FR ** 2) * wl[bi][None, :]
+    hist, edges = np.histogram(pan.ravel(), bins=nb, range=(-1.0, 1.0), weights=e.ravel())
+    if hist.sum() <= 0:
+        return None
+    occ = hist / hist.sum()
+    c = (edges[:-1] + edges[1:]) / 2.0
+    free = 1.0 - occ / occ.max()
+    a = np.abs(c)
+    o = np.argsort(a)
+    cum = np.cumsum(occ[o])
+    reach = float(a[o][min(int(np.searchsorted(cum, 0.99)), len(a) - 1)])
+    return c, free, reach
+
+
+def _pb_place(c, free, reach, voices):
+    # voices: [(recorded_pan, power)] biggest first. The biggest keeps its recorded side,
+    # each next voice goes to the lighter side, in the emptiest bin farthest from those placed.
+    c = np.asarray(c, dtype=np.float64)
+    idx = [j for j in range(len(c)) if abs(c[j]) <= reach + 1e-9]
+    if not any(abs(c[j]) > 1e-9 for j in idx):
+        idx = list(range(len(c)))
+    taken, out = [0.0], []
+    E = {-1: 0.0, 1: 0.0}
+    for rec, pw in voices:
+        if E[-1] == E[1]:
+            if abs(rec) > 1e-3:
+                side = 1 if rec > 0 else -1
+            else:
+                fr = {sd: float(sum(free[j] for j in idx if np.sign(c[j]) == sd)) for sd in (-1, 1)}
+                side = 1 if fr[1] >= fr[-1] else -1
+        else:
+            side = -1 if E[-1] < E[1] else 1
+        cand = [j for j in idx if np.sign(c[j]) == side] or idx
+        best = max(cand, key=lambda j: (round(float(free[j]) * min(abs(float(c[j]) - q) for q in taken), 6), abs(c[j])))
+        pos = float(c[best])
+        taken.append(pos)
+        out.append(pos)
+        E[side] += float(pw)
+    return out
+
+
+def _pb_declip(v, sr):
+    dc = globals().get("_declip")
+    if dc is None:
+        return v, None
+    try:
+        import wratty_fix_v2
+        if not wratty_fix_v2.needs_declip(v.T):
+            return v, None
+        fixed, rpt = dc.declip(v, sr)
+        if rpt.get("repaired", 0) > 0:
+            return np.asarray(fixed, dtype=np.float32), rpt
+    except Exception:
+        pass
+    return v, None
+
+
+def _pb_env(x, sr, bpm):
+    # 0..1 envelope: 0 at the stem's own noise level, 1 where it sings. Both levels come
+    # from a two-class (Otsu) split of the stem's own frame levels; smoothing is tempo-based.
+    m = np.asarray(x, dtype=np.float32)
+    m = np.sqrt((m ** 2).mean(axis=0)) if m.ndim == 2 else np.abs(m)
+    n = len(m)
+    hop = max(1, int(sr * 0.01))
+    k = n // hop
+    if k < 8:
+        return np.ones(n, dtype=np.float32)
+    fr = m[:k * hop].reshape(k, hop)
+    db = 20.0 * np.log10(np.sqrt((fr ** 2).mean(axis=1)) + 1e-9)
+    v = db[db > -100.0]
+    if len(v) < 8:
+        return np.ones(n, dtype=np.float32)
+    hist, edges = np.histogram(v, bins=64)
+    c = (edges[:-1] + edges[1:]) / 2.0
+    w = hist.astype(np.float64)
+    tot, cw, cm = w.sum(), np.cumsum(w), np.cumsum(w * c)
+    lo, hi, best = float(v.min()), float(v.max()), -1.0
+    for i in range(len(c) - 1):
+        w0, w1 = cw[i], tot - cw[i]
+        if w0 <= 0 or w1 <= 0:
+            continue
+        mu0, mu1 = cm[i] / w0, (cm[-1] - cm[i]) / w1
+        sb = w0 * w1 * (mu0 - mu1) ** 2
+        if sb > best:
+            best, lo, hi = sb, mu0, mu1
+    if hi - lo < 1e-3:
+        return np.ones(n, dtype=np.float32)
+    a = np.clip((db - lo) / (hi - lo), 0.0, 1.0)
+    bt = 60.0 / float(bpm) if bpm and float(bpm) > 0 else 0.6
+    ca = np.exp(-hop / (sr * max(bt / 32.0, 0.002)))
+    cr = np.exp(-hop / (sr * max(bt / 4.0, 0.01)))
+    sm, y = np.empty_like(a), 0.0
+    for i in range(len(a)):
+        cc = ca if a[i] > y else cr
+        y = cc * y + (1.0 - cc) * a[i]
+        sm[i] = y
+    env = np.repeat(sm, hop).astype(np.float32)
+    if len(env) < n:
+        env = np.concatenate([env, np.full(n - len(env), sm[-1], dtype=np.float32)])
+    return env[:n]
+
+
+def _pb_swing(x, sr):
+    # how far the lead's quiet phrases sit below its average: 400 ms blocks, BS.1770
+    # relative gate (-10 LU), 10th percentile as in the EBU R128 loudness range.
+    a = np.atleast_2d(np.asarray(x, dtype=np.float32))
+    n = int(0.4 * sr)
+    k = a.shape[1] // n
+    if k < 4:
+        return 0.0
+    q = (a[:, :k * n].reshape(a.shape[0], k, n) ** 2).mean(axis=2).sum(axis=0) + 1e-12
+    db = 10.0 * np.log10(q)
+    act = db[db >= 10.0 * np.log10(q.mean()) - 10.0]
+    if len(act) < 4:
+        return 0.0
+    return float(10.0 * np.log10(np.mean(10.0 ** (act / 10.0))) - np.percentile(act, 10))
+
+
+def _pb_smr(x, ref, sr, nfft=4096):
+    # audibility: how far the voice sits above what masks it (lead + beat), band by band,
+    # weighted by where the voice's own energy is, over the frames where the voice sings.
+    P, Q = _pb_frames(x, nfft), _pb_frames(ref, nfft)
+    if P is None or Q is None:
+        return None
+    k = min(len(P), len(Q))
+    P, Q = P[:k], Q[:k]
+    e = P.sum(axis=1)
+    act = e >= e.mean() * 0.1
+    if not act.any():
+        return None
+    f = np.fft.rfftfreq(nfft, 1.0 / sr)
+    ed = _pb_edges(sr)
+    sel = [(f >= ed[i]) & (f < ed[i + 1]) for i in range(len(ed) - 1)]
+    Pa, Qa = P[act], Q[act]
+    bx = np.array([Pa[:, m].sum(axis=1).mean() for m in sel])
+    br = np.array([Qa[:, m].sum(axis=1).mean() for m in sel])
+    w = bx / (bx.sum() + 1e-12)
+    return float((w * 10.0 * np.log10((bx + 1e-12) / (br + 1e-12))).sum())
+
+
+def _pb_stack(vs, sr, st, role, lead_in, lead_post, beat, bpm):
+    import math
+    try:
+        import noise_clean as _nc
+    except Exception:
+        _nc = None
+    plan = {"role": role}
+    prep = []
+    for v0 in vs:
+        v = np.asarray(v0, dtype=np.float32)
+        rec = _pb_image(v)
+        if _nc is not None:
+            try:
+                v, _r = _nc.clean(v, sr, role=role)
+            except Exception:
+                pass
+        v, dcr = _pb_declip(v, sr)
+        prep.append({"v": v, "L": _pb_lufs(v, sr), "rec": rec, "declip": int((dcr or {}).get("repaired", 0))})
+    use = [q for q in prep if q["L"] > -70.0]
+    n = len(use)
+    plan["voices_in"], plan["voices_used"] = len(prep), n
+    if n < 2:
+        return None, plan, None
+    feed = _pb_lufs(lead_in, sr) - _pb_swing(lead_in, sr) - 10.0 * math.log10(n)
+    last_mv = None
+    for q in use:
+        env = _pb_env(q["v"], sr, bpm)
+        pk = float(np.max(np.abs(q["v"]))) + 1e-9
+        g = min(10.0 ** ((feed - q["L"]) / 20.0), 1.0 / pk)
+        vv = (q["v"] * (1.0 + (g - 1.0) * env)).astype(np.float32)
+        y, last_mv = _role_chain(vv, sr, st, role)
+        y = np.asarray(y, dtype=np.float32)
+        q["mono"] = (y.mean(axis=0) if y.ndim == 2 else y).astype(np.float32)
+        q["pw"] = float(np.mean(np.square(q["mono"], dtype=np.float64)))
+    order = sorted(range(n), key=lambda k: -use[k]["pw"])
+    prefs = [(use[k]["rec"], use[k]["pw"]) for k in order]
+    ff = _pb_field(beat, lead_post, sr) if beat is not None else None
+    if ff is not None:
+        got = _pb_place(ff[0], ff[1], ff[2], prefs)
+        plan["field_reach"] = round(ff[2], 2)
+    else:
+        got = [a for a, _w in prefs]
+    for k, pos in zip(order, got):
+        use[k]["pan"] = float(pos)
+    Lm = max(q["mono"].shape[0] for q in use)
+    ref = _pb_lufs(lead_post, sr) - 10.0 * math.log10(n)
+    lp = np.asarray(lead_post, dtype=np.float32)
+    if beat is not None:
+        bt = np.asarray(beat, dtype=np.float32)
+        nn = max(lp.shape[1], bt.shape[1])
+        masker = (_pad(lp, nn) + _pad(bt, nn)).astype(np.float32)
+    else:
+        masker = lp
+    for q in use:
+        lv = _pb_lufs(q["mono"][None, :], sr)
+        g0 = 10.0 ** ((ref - lv) / 20.0) if lv > -70.0 else 1.0
+        q["m0"] = (q["mono"] * g0).astype(np.float32)
+        q["aud"] = _pb_smr(q["m0"], masker, sr)
+    auds = [q["aud"] for q in use]
+    if all(a is not None for a in auds):
+        mean_a = float(np.mean(auds))
+        for q in use:
+            q["gd"] = 10.0 ** ((mean_a - q["aud"]) / 20.0)
+    else:
+        for q in use:
+            q["gd"] = 1.0
+    S_eq = np.zeros((2, Lm), dtype=np.float32)
+    S = np.zeros((2, Lm), dtype=np.float32)
+    for q in use:
+        ang = (q["pan"] + 1.0) * math.pi / 4.0
+        c, sn = math.cos(ang), math.sin(ang)
+        m0 = q["m0"]
+        env = _pb_env(m0, sr, bpm)
+        gc = q["gd"] if q["gd"] <= 1.0 else (1.0 + (q["gd"] - 1.0) * env)
+        m1 = (m0 * gc).astype(np.float32)
+        S_eq[0, :len(m0)] += m0 * c
+        S_eq[1, :len(m0)] += m0 * sn
+        S[0, :len(m1)] += m1 * c
+        S[1, :len(m1)] += m1 * sn
+    l_eq, l_adj = _pb_lufs(S_eq, sr), _pb_lufs(S, sr)
+    if l_adj > -70.0 and l_eq > -70.0:
+        S = (S * (10.0 ** ((l_eq - l_adj) / 20.0))).astype(np.float32)
+    plan["balance"] = [{"audibility_db": (None if q["aud"] is None else round(q["aud"], 1)),
+                        "gain_db": round(20.0 * math.log10(q["gd"]), 1)} for q in use]
+    plan["voices"] = [{"pan_recorded": round(float(q["rec"]), 2), "pan_placed": round(q["pan"], 2),
+                       "declip_repaired": q["declip"]} for q in use]
+    return S, plan, last_mv
+
+
+def _pb_space(vs, y, sr, bpm, r, beat, space, pre):
+    genre = "rap" if r == "feature" else _PRESET.get("_name", "afrobeats")
+    role = "lead" if r == "feature" else r
+    if r in ("backing", "adlib") and pre.get("lead") is not None:
+        try:
+            return vs.build(y, sr, bpm=bpm, genre=genre, role=role, beat=beat, space=space,
+                            duck_from=np.asarray(pre["lead"], dtype=np.float32))
+        except Exception:
+            pass
+    return vs.build(y, sr, bpm=bpm, genre=genre, role=role, beat=beat, space=space)
+
+
 def _role_buses(pre, sr, bpm, raised, beat=None, fx_plans=None, reverb_level=1.0):
     """Give each vocal role its OWN glue and its OWN reverb depth, then sum.
     No cross-role compression: the lead is never glued to backing or adlib.
@@ -1435,7 +1745,7 @@ def _role_buses(pre, sr, bpm, raised, beat=None, fx_plans=None, reverb_level=1.0
             # TRY NEW vocal_space PATCH
             try:
                 import vocal_space
-                _bus, _vs_rep = vocal_space.build(y, sr, bpm=bpm, genre=("rap" if r == "feature" else _PRESET.get("_name", "afrobeats")), role=("lead" if r == "feature" else r), beat=beat, space=_pl)
+                _bus, _vs_rep = _pb_space(vocal_space, y, sr, bpm, r, beat, _pl, pre)
                 y = y + _bus  # Additive bus: dry vocal + wet space
                 _ms, _kind = 0, "vocal_space"
                 _PRESET["_vocal_space_used"] = True
@@ -1716,6 +2026,15 @@ def _role_chain(voc, sr, st, role):
         except Exception as _cge:
             moves.append(["clip-gain-error", str(_cge)[:80]])
 
+    # --- Adaptive phrase/word clip gain, before the compressor
+    if _NEW["phrase_level"] and role in ("lead", "adlib", "backing"):
+        try:
+            import human_engineer
+            voc, _lr = human_engineer.level_phrases(voc, sr)
+            moves.append(["phrase-level", _lr])
+        except Exception as _le:
+            moves.append(["phrase-level-error", str(_le)[:80]])
+
     out = Pedalboard(ch)(voc, sr).astype(np.float32)
 
     # --- 1176-style FET stage (UREI Rev D topology, feedback, near-instant attack).
@@ -1818,10 +2137,21 @@ def _role_chain(voc, sr, st, role):
     # Professional Engineering Fix: Clean out the harsh sibilance BEFORE saturating
     out, dd = _deess(out, sr, st)
     moves.append(["de-ess", dd])
-    
-    # Conditional low-mid shaping — only fires when the source is genuinely
-    # muddy. Voices that aren't muddy keep their body.
-    if st.get("mud", 0) > 1.0:
+
+    # Conditional low-mid shaping — size from the vocal as it sounds NOW
+    if _NEW["smart_mud"]:
+        try:
+            import human_engineer
+            _cut, _bump = human_engineer.low_mid_cut(out, sr)
+            if _cut > 0.2:
+                out = Pedalboard([
+                    PeakFilter(cutoff_frequency_hz=320.0, gain_db=-_cut, q=1.1),
+                    LowShelfFilter(cutoff_frequency_hz=150.0, gain_db=-0.6 * _cut),
+                ])(out, sr).astype(np.float32)
+                moves.append(["smart-mud", {"cut_db": _cut, "bump_db": _bump}])
+        except Exception as _he:
+            moves.append(["smart-mud-error", str(_he)[:80]])
+    elif st.get("mud", 0) > 1.0:
         try:
             out = Pedalboard([
                 PeakFilter(cutoff_frequency_hz=320.0, gain_db=-2.5, q=1.1),
@@ -2189,9 +2519,11 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
     beat = _sum(beats) if beats else None
     # Shift BEAT later (pad with silence) so vocal lands on the beat.
     ro_map = {}
+    ro_voices = {}
     for r in ROLE_VOCALS:
         arrs = groups.get(r) or []
         if arrs:
+            ro_voices[r] = list(arrs)
             ro_map[r] = _sum(arrs)
             if len(arrs) > 1:
                 try:
@@ -2307,7 +2639,12 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
                 if not wratty_fix_v2.needs_declip(_v.T):
                     continue
                 _fixed, _drep = _declip.declip(_v, sr)
-                if _drep.get("repaired", 0) > 0:
+                _long = 0
+                if _NEW["long_declip"]:
+                    import human_engineer
+                    _fixed, _long = human_engineer.repair_long_clips(_v, _fixed)
+                    _drep["long_repaired"] = _long
+                if _drep.get("repaired", 0) > 0 or _long:
                     ro_map[_r] = _fixed
                     rep.setdefault("declip", {})[_r] = _drep
             except Exception as _e:
@@ -2373,10 +2710,23 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
         except Exception as _e:
             rep.setdefault('noise_clean', {})[r] = 'failed: ' + str(_e)[:80]
         # ──────────────────────
-        y, mv = _role_chain(ro_map[r], sr, st, r)
+        y = None
+        _stk_done = False
+        _vs = ro_voices.get(r) or []
+        if r in ("adlib", "backing") and len(_vs) >= 2 and "lead" in _pre and "lead" in ro_map:
+            try:
+                _stk, _plan, _mvs = _pb_stack(_vs, sr, st, r, ro_map["lead"], _pre["lead"], beat, bpm)
+                rep.setdefault("voice_stack", {})[r] = _plan
+                if _stk is not None:
+                    y, mv, _stk_done = _stk, _mvs, True
+            except Exception as _se:
+                y = None
+                rep.setdefault("voice_stack_error", {})[r] = str(_se)[:200]
+        if y is None:
+            y, mv = _role_chain(ro_map[r], sr, st, r)
         if r == "lead":
             pass  # dry lead stays mono/centered. Width lives on the wet return.
-        if ROLE_TREAT[r]["width"] != 1.0:
+        if ROLE_TREAT[r]["width"] != 1.0 and not _stk_done:
             y = _widen(y, sr, ROLE_TREAT[r]["width"])
         _pre[r] = y
         parts.append(y); moves[r] = mv
@@ -2418,6 +2768,43 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
     rep["level_passes"] = level_passes
 
     _dry_voc = core.copy()
+    _dbl_pre, _sids = None, []
+    try:
+        _dbl_on = not (_fx_plans.get("lead", {}).get("skip_adt") or _fx_plans.get("feature", {}).get("skip_adt"))
+        _sids = [r for r in ("lead", "adlib") if r in ro_map] if _dbl_on else []
+        if _sids:
+            _dbl_pre = _double(_sum([ro_map[r] for r in _sids]), sr)
+        _roles = [r for r in ("backing", "adlib") if r in _pre]
+        if _roles and "lead" in _pre:
+            _rg = 10.0 ** (raised / 20.0)
+            _ld = (np.asarray(_pre["lead"], dtype=np.float32) * _rg).astype(np.float32)
+            if _dbl_pre is not None:
+                _nn = max(_ld.shape[1], _dbl_pre.shape[1])
+                _ls = (_pad(_ld, _nn) + _pad(_dbl_pre, _nn)).astype(np.float32)
+            else:
+                _ls = _ld
+            _Ll = _pb_lufs(_ls, sr)
+            _sw = _pb_swing(_ls, sr)
+            _eff = max(0.0, _Ll - _pb_lufs(_ld, sr))
+            _lp = {"lead_stack_lufs": round(_Ll, 1), "lead_quiet_phrase_below_db": round(_sw, 1),
+                   "double_lift_db": round(_eff, 1)}
+            if _sw > 0.0:
+                for _r in _roles:
+                    _x = (np.asarray(_pre[_r], dtype=np.float32) * _rg).astype(np.float32)
+                    _Lx = _pb_lufs(_x, sr)
+                    if _Lx <= -70.0:
+                        continue
+                    _g = (_Ll - _sw) - _Lx
+                    if _eff > 0.0:
+                        _g = min(_g, _eff)
+                    _g = max(0.0, min(_g, _peak_db(_ls) - _peak_db(_x)))
+                    if _g > 0.0:
+                        _env = _pb_env(_x, sr, bpm)
+                        _pre[_r] = (np.asarray(_pre[_r], dtype=np.float32) * (1.0 + (10.0 ** (_g / 20.0) - 1.0) * _env)).astype(np.float32)
+                    _lp[_r] = {"before_lufs": round(_Lx, 1), "applied_db": round(_g, 1)}
+            rep["level_plan"] = _lp
+    except Exception as _lpe:
+        rep["level_plan_error"] = str(_lpe)[:150]
     core, _info = _role_buses(_pre, sr, bpm, raised, beat=beat, fx_plans=_fx_plans)
     core = _asake_add_group(core, _pre, sr, bpm, rep)
     try:
@@ -2477,7 +2864,7 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
         rep["fx_detect_adt"] = "skipped (vocal already wide/doubled)"
     side_ids = [r for r in ("lead", "adlib") if r in ro_map] if _DOUBLE_ON else []
     if side_ids:
-        dbl = _double(_sum([ro_map[r] for r in side_ids]), sr)
+        dbl = _dbl_pre if (_dbl_pre is not None and sorted(side_ids) == sorted(_sids)) else _double(_sum([ro_map[r] for r in side_ids]), sr)
         if dbl is not None:
             try:
                 _lf = lambda x: round(float(integrated_lufs(x, sr)), 1)
