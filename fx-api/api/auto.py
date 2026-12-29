@@ -1737,7 +1737,6 @@ def _role_buses(pre, sr, bpm, raised, beat=None, fx_plans=None, reverb_level=1.0
             _dl *= fx_plans[r].get("delay_send_scale", 1.0)
         
         # USER TOGGLE: Apply the user's reverb multiplier safely here
-        _pl *= reverb_level
         # _dl *= reverb_level  # LOCKED: Delay is 100% controlled by adaptive_ambience.py
         _pfd = bool(cfg.get("plate_from_delay", False))
         if _pl or _dl or _pfd:
@@ -1745,7 +1744,7 @@ def _role_buses(pre, sr, bpm, raised, beat=None, fx_plans=None, reverb_level=1.0
             # TRY NEW vocal_space PATCH
             try:
                 import vocal_space
-                _bus, _vs_rep = _pb_space(vocal_space, y, sr, bpm, r, beat, _pl, pre)
+                _bus, _vs_rep = _pb_space(vocal_space, y, sr, bpm, r, beat, _pl + (reverb_level - 1.0) * 0.75, pre)
                 y = y + _bus  # Additive bus: dry vocal + wet space
                 _ms, _kind = 0, "vocal_space"
                 _PRESET["_vocal_space_used"] = True
@@ -2805,7 +2804,7 @@ def mix(groups, sr, loud="MEDIUM", reverb_level=1.0):
             rep["level_plan"] = _lp
     except Exception as _lpe:
         rep["level_plan_error"] = str(_lpe)[:150]
-    core, _info = _role_buses(_pre, sr, bpm, raised, beat=beat, fx_plans=_fx_plans)
+    core, _info = _role_buses(_pre, sr, bpm, raised, beat=beat, fx_plans=_fx_plans, reverb_level=reverb_level)
     core = _asake_add_group(core, _pre, sr, bpm, rep)
     try:
         rep["vocal_bus_stages"] = {"dry_sum": round(float(integrated_lufs(_dry_voc, sr)), 1),
